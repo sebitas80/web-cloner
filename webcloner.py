@@ -24,6 +24,9 @@
       que hasta la navegacion hecha por JavaScript funcione.
     * Menu final: abrir, revisar, completar o clonar otra web sin reiniciar.
     * Respeta robots.txt (desactivable con --no-robots bajo tu responsabilidad).
+    * Reproduccion de API (fetch/XHR) sin red, login manual, reanudar y
+      actualizar, clon desde archive.org y exportacion (ZIP, WARC, un archivo,
+      Markdown, codigo fuente desde source maps).
     * Reporte en consola + manifiesto JSON. Cero dependencias obligatorias
       (usa `requests` si esta, y `playwright` solo para el modo render).
 
@@ -63,8 +66,13 @@ import html as html_mod
 import urllib.error
 import urllib.request
 
+from wclib import discover as sources
+from wclib import export
+from wclib.browser import PLAYWRIGHT_INSTALL, BrowserEngine, interactive_login
+from wclib.replay import REPLAY_REL, Recorder
+
 APP_NAME = "WebCloner"
-APP_VERSION = "4.0.0"
+APP_VERSION = "5.0.0"
 APP_TAG = "Clonador de sitios web con control de fidelidad"
 
 try:  # acelerador opcional: sesiones persistentes, cookies y compresion
@@ -422,6 +430,18 @@ def is_http_url(url: str) -> bool:
     return scheme in ("http", "https")
 
 
+TRACKING_RE = re.compile(r"(?i)^(utm_[a-z]+|fbclid|gclid|gbraid|wbraid|msclkid|yclid|"
+                         r"mc_cid|mc_eid|_ga|_gl|igshid)$")
+
+# Seguir estos enlaces cierra la sesion o cambia datos en el sitio real.
+DANGEROUS_RE = re.compile(
+    r"(?i)(?:/(?:log[-_]?out|sign[-_]?out|log[-_]?off|cerrar[-_]?sesion|desconectar)"
+    r"(?:\.\w+)?(?:/|\?|$)|[?&](?:add[-_]to[-_]cart|remove[-_]item)=|"
+    r"[?&](?:action|do|task)=(?:log[-_]?out|delete|remove|unsubscribe)\b)")
+
+KEEP = "\ue000"     # marca un enlace que se queda apuntando a internet a proposito
+
+
 def normalize_url(url: str) -> str:
     """Forma canonica de una URL: sin fragmento, host en minusculas, sin puerto por defecto."""
     url = (url or "").strip()
@@ -450,7 +470,11 @@ def normalize_url(url: str) -> str:
         path = posixpath.normpath(path)
         if trailing and not path.endswith("/"):
             path += "/"
-    return urlunsplit((scheme, netloc, path, parts.query, ""))
+    query = parts.query
+    if query:                                   # parametros de publicidad: misma pagina
+        query = "&".join(p for p in query.split("&")
+                         if not TRACKING_RE.match(p.split("=")[0]))
+    return urlunsplit((scheme, netloc, path, query, ""))
 
 
 def host_of(url: str) -> str:
@@ -467,6 +491,13 @@ def base_domain(host: str) -> str:
     if parts[-2] in ("com", "co", "net", "org", "gov", "edu") and len(parts[-1]) == 2:
         return ".".join(parts[-3:])
     return ".".join(parts[-2:])
+
+
+def same_site(url: str, root_host: str) -> bool:
+    """El host es el del sitio o un subdominio suyo (para cookies y credenciales)."""
+    host = strip_www(host_of(url)).split(":")[0]
+    root = strip_www(root_host).split(":")[0]
+    return bool(root) and (host == root or host.endswith("." + root))
 
 
 def strip_www(host: str) -> str:
@@ -686,7 +717,7 @@ class Config:
     external_assets: bool = True
     subdomains: bool = False
     robots: bool = True
-    max_size_mb: float = 25.0
+    max_size_mb: float = 300.0
     include: List[str] = field(default_factory=list)
     exclude: List[str] = field(default_factory=list)
     headers: List[str] = field(default_factory=list)
@@ -741,10 +772,32 @@ class Config:
     audit: bool = True            # verificar y recuperar referencias rotas
     offline_strict: bool = True   # ningun enlace interno vuelve al sitio original
 
+    # -- version 5 ------------------------------------------------------------
+    render_threads: int = 3       # navegadores en paralelo
+    interact: bool = False        # abrir desplegables, pestanas y "ver mas"
+    responsive: bool = False      # repetir en tamano movil y tablet
+    original_html: bool = False   # guardar el HTML del servidor, no el renderizado
+    screenshots: bool = False
+    pdf: bool = False
+    replay: bool = True           # guardar respuestas fetch/XHR para usarlas sin red
+    allow_actions: bool = False   # seguir tambien /logout, add-to-cart...
+    max_query_variants: int = 80  # tope de ?combinaciones por ruta (trampas)
+    update: bool = False          # volver a clonar pidiendo solo lo que cambio
+    resume: bool = False          # seguir un clon interrumpido
+    login: bool = False           # iniciar sesion a mano antes de clonar
+    storage_state: Optional[dict] = None
+    sourcemaps: bool = False      # reconstruir el codigo fuente
+    archive_urls: bool = False    # sembrar con lo que archive.org conoce
+    from_archive: str = ""        # fecha AAAAMMDD: clonar la copia archivada
+    zip: bool = False
+    warc: bool = False
+    single_file: bool = False
+    markdown: bool = False
+
     # -- derivados ------------------------------------------------------------
     @property
     def max_bytes(self) -> int:
-        return int(self.max_size_mb * 1024 * 1024)
+        return int(self.max_size_mb * 1024 * 1024) if self.max_size_mb > 0 else 1 << 62
 
     def extra_headers(self) -> Dict[str, str]:
         out: Dict[str, str] = {}
@@ -889,7 +942,12 @@ class Fetcher:
                       "image/avif,image/webp,*/*;q=0.8",
             "Accept-Language": "es-AR,es;q=0.9,en;q=0.8",
         }
-        self.headers.update(cfg.extra_headers())
+        extra = cfg.extra_headers()
+        # Cookie y Authorization solo viajan al propio sitio, nunca a los CDN.
+        self.private = {k: v for k, v in extra.items()
+                        if k.lower() in ("cookie", "authorization")}
+        self.headers.update({k: v for k, v in extra.items() if k not in self.private})
+        self.root_host = host_of(normalize_url(cfg.url))
         # Muchas CDN e instalaciones con anti-hotlinking devuelven 403 si la
         # peticion no trae Referer: sin esto se pierden imagenes y fuentes.
         self.referer = ""
@@ -900,6 +958,9 @@ class Fetcher:
 
         if HAS_REQUESTS:
             self.session = requests.Session()
+            adapter = requests.adapters.HTTPAdapter(pool_connections=32, pool_maxsize=64)
+            self.session.mount("http://", adapter)
+            self.session.mount("https://", adapter)
             self.session.headers.update(self.headers)
         else:
             self.session = None
@@ -920,6 +981,14 @@ class Fetcher:
         if wait > 0:
             time.sleep(wait)
 
+    def _slow_down(self, exc) -> None:
+        try:
+            wait = float(exc.headers.get("Retry-After"))
+        except (AttributeError, TypeError, ValueError):
+            wait = 2.0
+        self.cfg.delay = min(max(self.cfg.delay * 2, 0.25), 5.0)
+        time.sleep(min(max(wait, 0.0), 30.0))
+
     # -- descarga -------------------------------------------------------------
     def get(self, url: str, extra: Optional[Dict[str, str]] = None) -> Response:
         last_error: Optional[Exception] = None
@@ -936,7 +1005,11 @@ class Fetcher:
                     self.bytes_downloaded += len(response.content)
                 return response
             except urllib.error.HTTPError as exc:       # 4xx: solo se reintentan algunos
+                if exc.code == 304:
+                    return Response(url=url, status=304, content=b"", content_type="")
                 last_error = exc
+                if exc.code in (429, 503):              # el servidor pide ir mas despacio
+                    self._slow_down(exc)
                 if exc.code and 400 <= exc.code < 500 and \
                         exc.code not in (403, 408, 429):
                     raise
@@ -947,6 +1020,8 @@ class Fetcher:
     def _headers_for(self, url: str, extra: Optional[Dict[str, str]] = None
                      ) -> Dict[str, str]:
         headers = dict(self.headers)
+        if same_site(url, self.root_host):
+            headers.update(self.private)
         if self.referer and normalize_url(url) != normalize_url(self.referer):
             headers["Referer"] = self.referer
         for name, value in (extra or {}).items():
@@ -957,6 +1032,14 @@ class Fetcher:
         return headers
 
     def _fetch(self, url: str, extra: Optional[Dict[str, str]] = None) -> Response:
+        stamp = self.cfg.from_archive
+        if stamp and not url.startswith("https://web.archive.org/"):
+            response = self._download("https://web.archive.org/web/%sid_/%s" % (stamp, url), extra)
+            response.url = url
+            return response
+        return self._download(url, extra)
+
+    def _download(self, url: str, extra: Optional[Dict[str, str]] = None) -> Response:
         limit = self.cfg.max_bytes
         if self.session is not None:                    # camino rapido con requests
             with self.session.get(url, timeout=self.cfg.timeout, stream=True,
@@ -970,7 +1053,8 @@ class Fetcher:
                         truncated = True
                         break
                 if raw.status_code >= 400:
-                    raise urllib.error.HTTPError(url, raw.status_code, raw.reason, None, None)
+                    raise urllib.error.HTTPError(url, raw.status_code, raw.reason,
+                                                 raw.headers, None)
                 return Response(
                     url=str(raw.url), status=raw.status_code, content=b"".join(chunks),
                     content_type=raw.headers.get("Content-Type", ""),
@@ -1057,7 +1141,8 @@ META_ASSET_KEYS = {"og:image", "og:image:url", "og:image:secure_url", "og:audio"
                    "og:video", "twitter:image", "twitter:image:src",
                    "msapplication-tileimage", "thumbnail"}
 
-CSS_URL_RE = re.compile(r"""url\(\s*(?P<q>['"]?)(?P<u>[^'")]*)(?P=q)\s*\)""", re.I)
+CSS_URL_RE = re.compile(r"""url\(\s*(?:"(?P<d>(?:\\.|[^"\\\n])*)"|'(?P<s>(?:\\.|[^'\\\n])*)'|"""
+                        r"""(?P<n>(?:[^'"()\s]|\([^'"()\s]*\))*))\s*\)""", re.I)
 CSS_IMPORT_RE = re.compile(r"""@import\s+(?P<q>['"])(?P<u>[^'"]+)(?P=q)""", re.I)
 META_REFRESH_RE = re.compile(r"""(?i)^(\s*\d+\s*;\s*url\s*=\s*)(['"]?)(.+?)\2\s*$""")
 
@@ -1068,13 +1153,17 @@ JS_ASSET_RE = re.compile(
     r"""eot|mp4|webm|ogg|mp3|wasm))(?P<q>\?[\w\-=&%.+]{0,120})?['"`]""", re.I)
 
 CHARSET_META_RE = re.compile(r"""(?i)<meta[^>]*charset\s*=\s*["']?([\w\-]+)""")
-HEAD_OPEN_RE = re.compile(r"(?i)<head[^>]*>")
+HEAD_OPEN_RE = re.compile(r"(?i)<head(?![\w\-])[^>]*>")
+
+
+def _css_value(match: re.Match) -> str:
+    return (match.group("d") or match.group("s") or match.group("n") or "").strip()
 
 
 def rewrite_css(text: str, resolver) -> str:
     """Reescribe url(...) y @import dentro de una hoja de estilos."""
     def _url(match: re.Match) -> str:
-        new = resolver(match.group("u").strip())
+        new = resolver(_css_value(match))
         if new is None:
             return match.group(0)
         return 'url("%s")' % new.replace('"', "%22")
@@ -1090,7 +1179,7 @@ def rewrite_css(text: str, resolver) -> str:
 
 def collect_css_urls(text: str) -> List[str]:
     """Extrae todas las URLs referenciadas por una hoja de estilos."""
-    found = [m.group("u").strip() for m in CSS_URL_RE.finditer(text)]
+    found = [_css_value(m) for m in CSS_URL_RE.finditer(text)]
     found += [m.group("u").strip() for m in CSS_IMPORT_RE.finditer(text)]
     return [u for u in found if u and not u.lower().startswith(SKIP_SCHEMES)]
 
@@ -1120,14 +1209,28 @@ def collect_js_urls(text: str, limit: int = 120) -> List[str]:
 
 
 def parse_srcset(value: str) -> List[Tuple[str, str]]:
-    """Descompone un srcset en pares (url, descriptor)."""
-    items = []
-    for chunk in value.split(","):
-        chunk = chunk.strip()
-        if not chunk:
+    """
+    Pares (url, descriptor). Las URLs pueden llevar comas dentro (Cloudinary,
+    imgix...): solo separa la coma que esta al final de una URL o tras el descriptor.
+    """
+    items, i, size = [], 0, len(value)
+    while i < size:
+        while i < size and (value[i].isspace() or value[i] == ","):
+            i += 1
+        start = i
+        while i < size and not value[i].isspace():
+            i += 1
+        url = value[start:i]
+        if not url:
+            break
+        if url.endswith(","):
+            items.append((url.rstrip(","), ""))
             continue
-        pieces = chunk.split(None, 1)
-        items.append((pieces[0], pieces[1] if len(pieces) > 1 else ""))
+        start, depth = i, 0
+        while i < size and (value[i] != "," or depth):
+            depth += {"(": 1, ")": -1}.get(value[i], 0)
+            i += 1
+        items.append((url, value[start:i].strip()))
     return items
 
 
@@ -1218,8 +1321,10 @@ class HtmlTransformer(HTMLParser):
     Sirve para las dos fases: descubrir enlaces (fase 1) y reescribirlos (fase 3).
     """
 
-    def __init__(self, base_url: str, on_url, drop_base: bool = True) -> None:
+    def __init__(self, base_url: str, on_url, drop_base: bool = True,
+                 origin_fn=None) -> None:
         super().__init__(convert_charrefs=False)
+        self.origin_fn = origin_fn
         self.base_url = base_url
         self.on_url = on_url
         self.drop_base = drop_base
@@ -1271,6 +1376,15 @@ class HtmlTransformer(HTMLParser):
                                 % html_mod.escape(self.base_url, quote=False))
                 return
 
+        if self.drop_base and tag == "meta" and any(
+                n.lower() == "http-equiv" and (v or "").lower() == "content-security-policy"
+                for n, v in attrs):
+            return                        # bloquearia los archivos locales del clon
+        if self.drop_base and tag in ("link", "script", "img", "video", "audio", "source"):
+            # al reescribir cambia el contenido (integrity) y en file:// no hay CORS
+            raw = re.sub(r"""(?i)\s(?:integrity|crossorigin)(?![\w\-])(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?""",
+                         "", raw)
+
         mapping = ATTR_URL_MAP.get(tag, {})
         rel_values: Set[str] = set()
         meta_key = ""
@@ -1310,6 +1424,8 @@ class HtmlTransformer(HTMLParser):
 
             if new is not None and new != value:
                 raw = _replace_attr_value(raw, name, value, new)
+        if self.origin_fn and any(n.lower().startswith(("data-", "on")) for n, _ in attrs):
+            raw = self.origin_fn(raw)         # JSON y JS metidos en atributos
         self.out.append(raw)
 
     def _rewrite_srcset(self, value: str, kind: str = "asset") -> Optional[str]:
@@ -1361,6 +1477,8 @@ class HtmlTransformer(HTMLParser):
             return
         if self._in_script and data.strip():
             self.inline_scripts.append(data)
+            if self.origin_fn:
+                data = self.origin_fn(data)
         self.out.append(data)
 
     def handle_entityref(self, name):
@@ -1421,9 +1539,9 @@ STAMP_MARK = "Clonado con %s v" % APP_NAME
 
 # Senales de que el servidor devolvio una pantalla anti-bots en vez de la pagina.
 CHALLENGE_MARKERS = (
-    "just a moment", "checking your browser", "cf-browser-verification",
-    "enable javascript and cookies", "ddos protection by", "attention required!",
-    "verifying you are human", "px-captcha", "hcaptcha", "g-recaptcha",
+    "cf-browser-verification", "cf_chl_opt", "<title>just a moment",
+    "checking your browser before", "ddos protection by", "px-captcha",
+    "<title>attention required! | cloudflare", "verifying you are human",
 )
 
 
@@ -1441,9 +1559,10 @@ LOCAL_REF_RE = re.compile(
     r"""([^"'>\s]+)""")
 
 
-def rewrite_html(html_text: str, base_url: str, resolver, stamp: bool = True) -> str:
+def rewrite_html(html_text: str, base_url: str, resolver, stamp: bool = True,
+                 origin_fn=None) -> str:
     """Fase 3: devuelve el HTML con todos los enlaces apuntando al clon local."""
-    parser = HtmlTransformer(base_url, resolver, drop_base=True)
+    parser = HtmlTransformer(base_url, resolver, drop_base=True, origin_fn=origin_fn)
     try:
         parser.feed(html_text)
         parser.close()
@@ -1644,28 +1763,34 @@ def origin_variants(host: str) -> List[str]:
     return sorted(set(out), key=len, reverse=True)
 
 
-def rewrite_origin_text(text: str, origins: List[str],
-                        prefix: str = "") -> Tuple[str, int]:
+def origin_pattern(host: str) -> re.Pattern:
+    """https://host, //host y su forma escapada, sin tocar host.otrodominio.com."""
+    return re.compile(r"(?<![\w\\])(?:https?:)?(?:\\?/){2}(?:www\.)?%s(?![\w.\-:@%%])"
+                      % re.escape(strip_www(host)), re.I)
+
+
+def rewrite_origin_text(text: str, pattern: re.Pattern,
+                        prefix: str = "", need_path: bool = False) -> Tuple[str, int]:
     """
     Convierte las URLs absolutas del propio sitio en rutas dentro del clon:
 
         https://misitio.com/vehiculos   ->   ../vehiculos     (modo file)
         https://misitio.com/vehiculos   ->   /vehiculos       (modo server)
 
-    `prefix` es el camino hasta la raiz del clon desde el documento actual, de
-    forma que el resultado funcione abriendo el archivo a doble clic. Cubre
-    tambien la forma escapada de los JSON incrustados (https:\\/\\/misitio.com).
+    Con need_path (JavaScript) el dominio suelto se deja: vaciarlo rompe
+    cosas como new URL(ruta, "https://misitio.com").
     """
     hits = 0
-    escaped_prefix = prefix.replace("/", "\\/")
-    for origin in origins:
-        for needle, replacement in ((origin, prefix),
-                                    (origin.replace("/", "\\/"), escaped_prefix)):
-            count = text.count(needle)
-            if count:
-                hits += count
-                text = text.replace(needle, replacement)
-    return text, hits
+
+    def replace(match: re.Match) -> str:
+        nonlocal hits
+        rest = text[match.end():match.end() + 2]
+        if need_path and not (rest.startswith("/") or rest == "\\/"):
+            return match.group(0)
+        hits += 1
+        return prefix.replace("/", "\\/") if "\\" in match.group(0) else prefix
+
+    return pattern.sub(replace, text), hits
 
 
 def root_prefix(rel: str) -> str:
@@ -1680,7 +1805,12 @@ _COMMENT_RE = re.compile(r"(?s)<!--.*?-->")
 _TAGS_RE = re.compile(r"(?s)<[^>]+>")
 _TAGNAME_RE = re.compile(r"<([a-zA-Z][\w:-]*)")
 _WS_RE = re.compile(r"\s+")
-_HINT_RE = re.compile(r"(?is)<script[^>]*data-wc-hint.*?</script>")
+_HINT_RE = re.compile(r"(?is)<script[^>]*data-wc-(?:hint|replay).*?</script>")
+
+SVG_REF_RE = re.compile(r"""(?i)(\s(?:xlink:)?href\s*=\s*)(["'])([^"'#][^"']*)\2""")
+API_CALL_RE = re.compile(r"""(?:\bfetch|\baxios(?:\.get)?|\.getJSON|\$\.get)\(\s*(["'`])([^"'`\s$]+)\1""")
+API_PATH_RE = re.compile(r"(?i)/api/|/wp-json/|/data/|\.json(?:\?|$)")
+SOURCEMAP_RE = re.compile(r"(?m)[#@]\s*sourceMappingURL=(\S+?)(?:\s*\*/)?\s*$")
 
 
 def strip_wc_extras(html_text: str) -> str:
@@ -1760,11 +1890,8 @@ FILE_FIX_SCRIPT = r"""
     return ROOT + v;
   }
   function fixSet(v) {
-    return v.split(",").map(function (p) {
-      var t = p.trim().split(/\s+/);
-      if (t[0]) t[0] = fixOne(t[0]);
-      return t.join(" ");
-    }).join(", ");
+    // solo toca las rutas que empiezan por "/": una URL puede llevar comas dentro
+    return v.replace(/(^|,\s+|\s[\d.]+[wx],)\s*\/(?!\/)/g, "$1" + ROOT + "/");
   }
   function fixEl(el) {
     if (!el || el.nodeType !== 1 || !el.getAttribute) return;
@@ -1815,222 +1942,6 @@ def inject_script(html_text: str, script: str) -> str:
     if cut == -1:
         return html_text + script
     return html_text[:cut] + script + html_text[cut:]
-
-
-# ==============================================================================
-#  SECCION 7 · MOTOR DE RENDER (navegador headless)
-# ==============================================================================
-
-PLAYWRIGHT_INSTALL = "pip install playwright  &&  python -m playwright install chromium"
-
-
-@dataclass
-class RenderResult:
-    """Resultado de renderizar una pagina en el navegador."""
-    html: str = ""
-    final_url: str = ""
-    resources: List[Tuple[str, bytes, str]] = field(default_factory=list)
-    error: str = ""
-    ok: bool = False
-
-
-class BrowserEngine:
-    """
-    Renderiza cada pagina en Chromium headless: ejecuta el JavaScript, hace
-    scroll de arriba a abajo para disparar animaciones y lazy-load, y captura
-    TODOS los recursos que el navegador pide por red (incluidos los que carga
-    el propio JS y que un analizador estatico jamas veria).
-    """
-
-    SCROLL_JS = """
-    async (cfg) => {
-      const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-      document.querySelectorAll('img[loading="lazy"]').forEach(el => el.loading = 'eager');
-      document.querySelectorAll('iframe[loading="lazy"]').forEach(el => el.loading = 'eager');
-      const height = () => Math.max(
-          document.body ? document.body.scrollHeight : 0,
-          document.documentElement ? document.documentElement.scrollHeight : 0);
-      const step = Math.max(window.innerHeight * 0.75, 320);
-      let y = 0, guard = 0;
-      while (y < height() && guard < cfg.maxSteps) {
-        window.scrollTo(0, y);
-        window.dispatchEvent(new Event('scroll'));
-        await sleep(cfg.delay);
-        y += step;
-        guard++;
-      }
-      window.scrollTo(0, height());
-      await sleep(cfg.delay * 2);
-      window.scrollTo(0, 0);
-      window.dispatchEvent(new Event('scroll'));
-      await sleep(220);
-      return height();
-    }
-    """
-
-    FORCE_ASSETS_JS = """
-    () => {
-      const pick = (el, names) => {
-        for (const n of names) { const v = el.getAttribute(n); if (v) return v; }
-        return null;
-      };
-      document.querySelectorAll('img,source,video,iframe').forEach(el => {
-        const v = pick(el, ['data-src','data-original','data-lazy-src','data-lazy']);
-        if (v && !el.getAttribute('src')) el.setAttribute('src', v);
-        const s = pick(el, ['data-srcset','data-lazy-srcset']);
-        if (s && !el.getAttribute('srcset')) el.setAttribute('srcset', s);
-      });
-      return document.querySelectorAll('img').length;
-    }
-    """
-
-    def __init__(self, cfg: "Config", ui: UI) -> None:
-        self.cfg = cfg
-        self.ui = ui
-        self._pw = None
-        self._browser = None
-        self._context = None
-        self.ready = False
-
-    # -- disponibilidad -------------------------------------------------------
-    @staticmethod
-    def available() -> bool:
-        try:
-            import playwright.sync_api  # noqa: F401
-            return True
-        except Exception:
-            return False
-
-    # -- ciclo de vida --------------------------------------------------------
-    def start(self) -> bool:
-        try:
-            from playwright.sync_api import sync_playwright
-        except Exception:
-            self.ui.warn("Playwright no esta instalado.", PLAYWRIGHT_INSTALL)
-            return False
-        try:
-            self._pw = sync_playwright().start()
-            self._browser = self._pw.chromium.launch(
-                headless=True,
-                args=["--disable-blink-features=AutomationControlled", "--mute-audio",
-                      "--no-sandbox", "--disable-dev-shm-usage"])
-            self._context = self._browser.new_context(
-                user_agent=self.cfg.user_agent,
-                viewport={"width": 1680, "height": 1050},
-                locale="es-AR", ignore_https_errors=True,
-                extra_http_headers=self.cfg.extra_headers() or None)
-            self._context.set_default_timeout(self.cfg.timeout * 1000)
-            self.ready = True
-            return True
-        except Exception as exc:
-            message = str(exc).strip().splitlines()[0] if str(exc) else type(exc).__name__
-            self.ui.warn("No se pudo abrir Chromium.", message[:120])
-            self.ui.info("Instalalo con:", "python -m playwright install chromium")
-            self.stop()
-            return False
-
-    def stop(self) -> None:
-        for closer in (getattr(self._context, "close", None),
-                       getattr(self._browser, "close", None),
-                       getattr(self._pw, "stop", None)):
-            try:
-                if closer:
-                    closer()
-            except Exception:
-                pass
-        self._pw = self._browser = self._context = None
-        self.ready = False
-
-    # -- render ---------------------------------------------------------------
-    def render(self, url: str) -> RenderResult:
-        if not self.ready:
-            return RenderResult(error="navegador no disponible")
-        result = RenderResult()
-        page = None
-        responses: List = []
-        try:
-            page = self._context.new_page()
-            page.on("response", responses.append)
-            page.on("dialog", lambda d: d.dismiss())
-            page.goto(url, wait_until="domcontentloaded",
-                      timeout=int(self.cfg.timeout * 1000))
-            self._settle(page)
-            try:
-                page.evaluate(self.FORCE_ASSETS_JS)
-            except Exception:
-                pass
-            if self.cfg.scroll:
-                try:
-                    page.evaluate(self.SCROLL_JS,
-                                  {"delay": self.cfg.scroll_delay,
-                                   "maxSteps": self.cfg.scroll_steps})
-                except Exception:
-                    pass
-                self._settle(page)
-            result.html = page.content()
-            result.final_url = page.url
-            result.ok = True
-            result.resources = self._collect(responses, result.final_url)
-        except Exception as exc:
-            message = str(exc).strip().splitlines()[0] if str(exc) else type(exc).__name__
-            result.error = message[:160]
-            if page is not None:
-                try:                                   # rescata lo que haya cargado
-                    result.html = page.content()
-                    result.final_url = page.url or url
-                    result.ok = bool(result.html)
-                    result.resources = self._collect(responses, result.final_url)
-                except Exception:
-                    pass
-        finally:
-            if page is not None:
-                try:
-                    page.close()
-                except Exception:
-                    pass
-        return result
-
-    def _settle(self, page) -> None:
-        """Espera a que la red y las fuentes se calmen."""
-        try:
-            page.wait_for_load_state("networkidle", timeout=self.cfg.render_wait)
-        except Exception:
-            pass
-        try:
-            page.evaluate("() => document.fonts ? document.fonts.ready : true")
-        except Exception:
-            pass
-        try:
-            page.wait_for_timeout(min(self.cfg.render_wait, 1500))
-        except Exception:
-            pass
-
-    def _collect(self, responses: List, final_url: str) -> List[Tuple[str, bytes, str]]:
-        """Lee el cuerpo de cada respuesta capturada por el navegador."""
-        out: List[Tuple[str, bytes, str]] = []
-        seen: Set[str] = set()
-        main = normalize_url(final_url)
-        for response in responses:
-            try:
-                url = response.url
-                if not is_http_url(url) or url in seen:
-                    continue
-                seen.add(url)
-                if response.status >= 400 or response.status in (204, 304):
-                    continue
-                kind = response.request.resource_type
-                if kind in ("websocket", "eventsource", "ping", "manifest_ignore"):
-                    continue
-                if kind == "document" and normalize_url(url) == main:
-                    continue                            # el HTML lo guardamos renderizado
-                body = response.body()
-                if not body:
-                    continue
-                ctype = response.header_value("content-type") or ""
-                out.append((url, body, ctype))
-            except Exception:
-                continue
-        return out
 
 
 # ==============================================================================
@@ -2141,7 +2052,16 @@ class Cloner:
 
         parts = urlsplit(self.start_url)
         self.origin = "%s://%s" % (parts.scheme, parts.netloc)
-        self.origins = origin_variants(self.root_host)
+        self.origin_re = origin_pattern(self.root_host)
+        self.recorder = Recorder(lambda u: strip_www(host_of(u)) == strip_www(self.root_host))
+        self.doc_seen: Set[str] = set()
+        self.rewritten: Set[str] = set()
+        self.query_variants: Dict[str, int] = {}
+        self.has_modules = False
+        self.server_pages: Set[str] = set()      # guardadas con el HTML del servidor
+        self.unstable_pages = 0
+        self.state: Dict[str, dict] = {}
+        self.cache: Dict[str, dict] = self._load_state() if (cfg.update or cfg.resume) else {}
         self.fetcher.referer = self.origin + "/"
         self.fidelity: Dict[str, float] = {}
         self.attempted_failed: Set[str] = set()   # se pidio de verdad y fallo
@@ -2182,17 +2102,128 @@ class Cloner:
             self.engine.stop()
             self.engine = None
 
+    # ---- originales y estado ------------------------------------------------
+    STATE_REL = "_webcloner/estado.json"
+
+    def _original_path(self, rel: str) -> str:
+        digest = hashlib.sha1(rel.encode("utf-8", "replace")).hexdigest()[:20]
+        return os.path.join(self.cfg.output, "_webcloner", "originales", digest)
+
+    def _register_doc(self, rel: str, url: str, doctype: str, text: str) -> None:
+        """
+        Guarda el texto sin reescribir. El enlazado parte siempre de esta copia,
+        asi puede repetirse sin ir deformando los enlaces.
+        """
+        path = self._original_path(rel)
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as handle:
+                handle.write(text.encode("utf-8", "replace"))
+        except OSError:
+            return
+        with self.doc_lock:
+            self.rewritten.discard(rel)
+            if rel not in self.doc_seen:
+                self.doc_seen.add(rel)
+                self.documents.append((rel, url, doctype))
+
+    def _load_state(self) -> Dict[str, dict]:
+        try:
+            with open(os.path.join(self.cfg.output, self.STATE_REL), encoding="utf-8") as handle:
+                return json.load(handle)
+        except (OSError, ValueError):
+            return {}
+
+    def save_state(self) -> None:
+        merged = dict(self.cache)
+        merged.update(self.state)
+        self._save(self.STATE_REL, json.dumps(merged).encode("utf-8"))
+
+    def _remember_state(self, url: str, rel: str, response: "Response") -> None:
+        self.state[url] = {"rel": rel, "type": response.content_type,
+                           "etag": response.headers.get("etag", ""),
+                           "modified": response.headers.get("last-modified", "")}
+
+    def _fetch_cached(self, url: str) -> "Response":
+        """Con --resume reutiliza lo bajado; con --update solo pide lo que cambio."""
+        entry = self.cache.get(url)
+        body = None
+        if entry:
+            rel = entry.get("rel", "")
+            for path in (self._original_path(rel), self.mapper.absolute(rel)):
+                try:
+                    with open(path, "rb") as handle:
+                        body = handle.read()
+                    break
+                except OSError:
+                    continue
+        if body is None:
+            return self.fetcher.get(url)
+        cached = Response(url=url, status=200, content=body, content_type=entry.get("type", ""),
+                          headers={"etag": entry.get("etag", ""),
+                                   "last-modified": entry.get("modified", "")})
+        if self.cfg.resume:
+            return cached
+        conditions = {}
+        if entry.get("etag"):
+            conditions["If-None-Match"] = entry["etag"]
+        if entry.get("modified"):
+            conditions["If-Modified-Since"] = entry["modified"]
+        response = self.fetcher.get(url, extra=conditions or None)
+        return cached if response.status == 304 else response
+
+    def _trap(self, url: str, kind: str) -> str:
+        """Acciones peligrosas y rutas infinitas (calendarios, filtros, bucles)."""
+        parts = urlsplit(url)
+        if not self.cfg.allow_actions and url != self.start_url and \
+                DANGEROUS_RE.search(parts.path + ("?" + parts.query if parts.query else "")):
+            return "accion peligrosa"
+        segments = [s for s in parts.path.split("/") if s]
+        if len(segments) > 6 and max(segments.count(s) for s in set(segments)) >= 4:
+            return "trampa: ruta que se repite"
+        if kind == "page" and parts.query:
+            key = parts.netloc + parts.path
+            self.query_variants[key] = self.query_variants.get(key, 0) + 1
+            if self.query_variants[key] > self.cfg.max_query_variants:
+                return "trampa: demasiados parametros"
+        return ""
+
+    def _discover_api(self, code: str, depth: int) -> None:
+        """Llamadas fetch/axios con la direccion escrita: se guardan para usarlas sin red."""
+        if not self.cfg.replay:
+            return
+        for match in API_CALL_RE.finditer(code):
+            try:
+                url = urljoin(self.origin + "/", match.group(2))
+            except ValueError:
+                continue
+            if API_PATH_RE.search(url) and in_scope(url, self.root_host, self.cfg.subdomains):
+                self.enqueue(url, depth, "api")
+
+    def _source_map(self, url: str, code: str) -> None:
+        match = SOURCEMAP_RE.search(code[-2000:])
+        reference = match.group(1) if match else url.split("?")[0] + ".map"
+        try:
+            if reference.startswith("data:"):
+                import base64
+                blob = base64.b64decode(reference.split(",", 1)[1])
+            else:
+                blob = self.fetcher.get(urljoin(url, reference)).content
+        except Exception:
+            return
+        export.write_sources(self.cfg.output, blob, sanitize_segment)
+
     # ---- cola ---------------------------------------------------------------
     def _admit(self, url: str, kind: str) -> Tuple[bool, str]:
         """Aplica todos los filtros. Devuelve (admitida, motivo_del_rechazo)."""
         if not is_http_url(url):
             return False, "esquema no soportado"
-        if kind in ("asset", "guess") and not self.cfg.assets:
+        if kind in ("asset", "guess", "api") and not self.cfg.assets:
             return False, "assets desactivados"
         inside = in_scope(url, self.root_host, self.cfg.subdomains)
         if kind in ("page", "probe") and not inside:
             return False, "fuera del dominio"
-        if kind in ("asset", "guess") and not inside and not self.cfg.external_assets:
+        if kind in ("asset", "guess", "api") and not inside and not self.cfg.external_assets:
             return False, "recurso externo"
         if self.exclude and any(p.search(url) for p in self.exclude):
             return False, "excluida por patron"
@@ -2202,6 +2233,9 @@ class Cloner:
             return False, "limite de paginas"
         if not self.robots.allowed(url):
             return False, "bloqueada por robots.txt"
+        trap = self._trap(url, kind)
+        if trap:
+            return False, trap
         return True, ""
 
     def enqueue(self, url: str, depth: int, kind: str) -> None:
@@ -2255,8 +2289,12 @@ class Cloner:
     # ---- tratamiento de un HTML --------------------------------------------
     def _handle_html(self, rel: str, final_url: str, text: str, depth: int) -> None:
         """Registra el documento y encola todo lo que referencia."""
-        with self.doc_lock:
-            self.documents.append((rel, final_url, "html"))
+        self._register_doc(rel, final_url, "html", force_utf8_meta(text))
+        if re.search(r"""(?i)<script\b[^>]*type\s*=\s*["']?module""", text):
+            self.has_modules = True
+        if self.cfg.replay:
+            for inline in re.findall(r"(?is)<script\b(?![^>]*\ssrc=)[^>]*>(.*?)</script>", text):
+                self._discover_api(inline, depth)
         if final_url == self.start_url or normalize_url(final_url) == self.start_url:
             self.entry_local = rel
 
@@ -2281,35 +2319,47 @@ class Cloner:
 
     def _handle_text_asset(self, rel: str, url: str, text: str, mime: str,
                            depth: int) -> None:
-        """CSS y JS: registra para reescritura y encola lo que referencian."""
-        if mime in CSS_MIMES:
-            with self.doc_lock:
-                self.documents.append((rel, url, "css"))
-            for reference in collect_css_urls(text):
-                try:
-                    self.enqueue(urljoin(url, reference), depth, "asset")
-                except ValueError:
-                    continue
-        elif "javascript" in mime or mime.endswith("/js") or "json" in mime:
+        """CSS, SVG y JS: registra para reescritura y encola lo que referencian."""
+        path = urlsplit(url).path.lower()
+        references: List[Tuple[str, str]] = []
+        if mime in CSS_MIMES or path.endswith(".css"):
+            self._register_doc(rel, url, "css", text)
+            references = [(r, "asset") for r in collect_css_urls(text)]
+        elif mime == "image/svg+xml":
+            self._register_doc(rel, url, "svg", text)
+            references = [(m.group(3), "asset") for m in SVG_REF_RE.finditer(text)]
+            references += [(r, "asset") for r in collect_css_urls(text)]
+        elif "javascript" in mime or mime.endswith("/js") or "json" in mime \
+                or path.endswith((".js", ".mjs")):
             # El JS lleva el dominio escrito a mano: hay que registrarlo para
             # que la fase de origen lo convierta en rutas del clon.
-            with self.doc_lock:
-                self.documents.append((rel, url, "text"))
+            self._register_doc(rel, url, "text", text)
             if self.cfg.deep_assets:
                 for reference in collect_js_urls(text, limit=self.cfg.js_limit):
-                    try:
-                        self.enqueue(urljoin(url, reference), depth, "guess")
-                    except ValueError:
-                        continue
+                    references.append((reference, "guess"))
+                    if "json" not in mime and not reference.startswith((".", "/", "http")):
+                        # en el navegador se resuelve contra la pagina, no contra el JS
+                        references.append((self.origin + "/" + reference, "guess"))
+            if "json" not in mime:
+                self._discover_api(text, depth)
+                if self.cfg.sourcemaps:
+                    self._source_map(url, text)
+        for reference, kind in references:
+            if reference.startswith("#"):
+                continue
+            try:
+                self.enqueue(urljoin(url, reference.split("#")[0]), depth, kind)
+            except ValueError:
+                continue
 
     # ---- descarga estatica --------------------------------------------------
     def _process(self, url: str, depth: int, kind: str) -> None:
         try:
-            response = self.fetcher.get(url)
+            response = self._fetch_cached(url)
         except Exception as exc:
             message = getattr(exc, "reason", None) or str(exc) or exc.__class__.__name__
             code = getattr(exc, "code", 0) or 0
-            if kind in ("guess", "probe"):            # candidata o sondeo: sin ruido
+            if kind in ("guess", "probe", "api"):     # candidata o sondeo: sin ruido
                 self.stats.add(misses=1)
                 self.ui.trace("skip", "candidata inexistente", shorten(url, 50))
                 return
@@ -2321,6 +2371,12 @@ class Cloner:
 
         final_url = normalize_url(response.url) or url
         is_page = response.is_html and kind in ("page", "probe")
+
+        if response.truncated:             # un archivo a medias no sirve: queda online
+            self.rejected[url] = "demasiado grande"
+            self.stats.add(skipped=1)
+            self.ui.warn("archivo mas grande que --max-size, no se guarda", shorten(final_url, 40))
+            return
 
         # Un sondeo que devuelve la misma pagina de "no encontrado" que cualquier
         # ruta inventada no es un hallazgo: se descarta para no llenar el clon.
@@ -2342,14 +2398,20 @@ class Cloner:
             data = force_utf8_meta(response.text()).encode("utf-8", "replace")
         self._save(rel, data)
 
+        if is_page:
+            self.server_pages.add(rel)
+        self._remember_state(url, rel, response)
+        if self.cfg.replay and not is_page and "json" in response.mime \
+                and (kind == "api" or API_PATH_RE.search(final_url)) \
+                and in_scope(url, self.root_host, self.cfg.subdomains):
+            self.recorder.add("GET", url, b"", response.status, response.content_type,
+                              response.content)
+
         self.stats.add(bytes=len(data))
         self.stats.add(pages=1) if is_page else self.stats.add(assets=1)
         self._remember(url=final_url, kind="page" if is_page else "asset",
                        status=response.status, size=len(data),
                        content_type=response.mime, local=rel, elapsed=response.elapsed)
-
-        if response.truncated:
-            self.ui.warn("archivo recortado por --max-size", shorten(final_url, 46))
 
         self.ui.trace("ok", "%s %s %s %s" % (
             self.ui.t("%-4s" % ("HTML" if is_page else
@@ -2358,14 +2420,25 @@ class Cloner:
 
         if is_page:
             self._handle_html(rel, final_url, response.text(), depth)
-        elif response.is_css or "javascript" in response.mime                 or "json" in response.mime                 or urlsplit(final_url).path.lower().endswith((".js", ".mjs", ".json")):
+        elif self._is_text_asset(response.mime, final_url):
             self._handle_text_asset(rel, final_url, response.text(), response.mime, depth)
+
+    @staticmethod
+    def _is_text_asset(mime: str, url: str) -> bool:
+        return (mime in CSS_MIMES or mime == "image/svg+xml" or "javascript" in mime
+                or "json" in mime
+                or urlsplit(url).path.lower().endswith((".css", ".js", ".mjs", ".json", ".svg")))
 
     # ---- descarga renderizada ----------------------------------------------
     def _process_rendered(self, url: str, depth: int, kind: str) -> None:
         assert self.engine is not None
+        if self.cfg.resume and url in self.cache:
+            self._process(url, depth, kind)
+            return
         result = self.engine.render(url)
         if not result.ok or not result.html:
+            if self.stop.is_set():                    # interrumpido: no seguir bajando
+                return
             self.ui.trace("warn", "render fallido, voy en modo estatico",
                           shorten(url, 44))
             self._process(url, depth, kind)
@@ -2376,8 +2449,19 @@ class Cloner:
         if final_url != url:
             self.mapper.alias(url, rel)
 
-        html_text = force_utf8_meta(result.html)
-        if self.cfg.freeze:
+        keep_original = bool(self.cfg.original_html and result.original)
+        freeze = self.cfg.freeze
+        if result.unstable:
+            self.unstable_pages += 1
+            modules = re.search(r"""(?i)<script\b[^>]*type\s*=\s*["']?module""", result.original)
+            if modules and self.cfg.link_mode == "file":
+                freeze = True               # los modulos no arrancan con doble clic
+            else:
+                keep_original = True        # que su propio JS la construya una sola vez
+        if keep_original:
+            self.server_pages.add(rel)
+        html_text = force_utf8_meta(result.original if keep_original else result.html)
+        if freeze:
             html_text = freeze_scripts(html_text)
         data = html_text.encode("utf-8", "replace")
         self._save(rel, data)
@@ -2386,6 +2470,15 @@ class Cloner:
                        content_type="text/html", local=rel, rendered=True)
         if result.error:
             self.ui.trace("warn", "render con avisos", result.error[:60])
+
+        stem = rel.rsplit(".", 1)[0]
+        if result.screenshot:
+            self._save("_webcloner/capturas/%s.png" % stem, result.screenshot)
+        if result.pdf:
+            self._save("_webcloner/pdf/%s.pdf" % stem, result.pdf)
+        if self.cfg.replay:
+            for method, api_url, sent, status, ctype, body in result.api:
+                self.recorder.add(method, api_url, sent, status, ctype, body)
 
         captured = 0
         for res_url, body, ctype in result.resources:
@@ -2397,6 +2490,8 @@ class Cloner:
             "+%d recursos capturados" % captured)
 
         self._handle_html(rel, final_url, html_text, depth)
+        for partial in result.partial:        # video/audio visto a trozos: bajarlo entero
+            self.enqueue(partial, depth, "asset")
 
     def _store_resource(self, url: str, body: bytes, ctype: str, depth: int) -> bool:
         """Guarda un recurso que ya trajo el navegador (sin volver a pedirlo)."""
@@ -2413,6 +2508,8 @@ class Cloner:
                 return False
             self.seen.add(key)
 
+        if len(body) > self.cfg.max_bytes:
+            return False
         rel = self.mapper.assign(key, ctype)
         if not self._save(rel, body):
             return False
@@ -2421,12 +2518,9 @@ class Cloner:
         self._remember(url=key, kind="asset", status=200, size=len(body),
                        content_type=mime, local=rel, rendered=True)
 
-        if mime in CSS_MIMES or "javascript" in mime or "json" in mime:
-            try:
-                text = body.decode("utf-8", "replace")
-            except Exception:
-                return True
-            self._handle_text_asset(rel, key, text, mime, depth)
+        self.state[key] = {"rel": rel, "type": ctype, "etag": "", "modified": ""}
+        if self._is_text_asset(mime, key):
+            self._handle_text_asset(rel, key, body.decode("utf-8", "replace"), mime, depth)
         return True
 
     # ---- hilos --------------------------------------------------------------
@@ -2448,7 +2542,7 @@ class Cloner:
                 self.queue.task_done()
 
     def _render_worker(self) -> None:
-        """Unico hilo que maneja el navegador (Playwright no es thread-safe)."""
+        """Toma paginas de la cola y se las pide a los navegadores."""
         while not self.stop.is_set():
             try:
                 url, depth, kind = self.page_queue.get(timeout=0.25)
@@ -2511,8 +2605,9 @@ class Cloner:
                                     name="wc-%02d" % i)
                    for i in range(max(1, self.cfg.threads))]
         if self.rendering:
-            workers.append(threading.Thread(target=self._render_worker, daemon=True,
-                                            name="wc-render"))
+            workers += [threading.Thread(target=self._render_worker, daemon=True,
+                                         name="wc-render-%d" % i)
+                        for i in range(self.engine.size)]
         for worker in workers:
             worker.start()
         threading.Thread(target=self._joiner, daemon=True).start()
@@ -2539,50 +2634,14 @@ class Cloner:
         self.ui.clear()
 
     # ---- FASE 1 -------------------------------------------------------------
-    def seed_from_sitemap(self) -> int:
-        """
-        Siembra el rastreo con el sitemap del sitio. Es la diferencia entre
-        adivinar la estructura a saltos y conocerla entera desde el arranque.
-        """
-        if not self.cfg.sitemap:
-            return 0
-        targets = [self.origin + "/sitemap.xml", self.origin + "/sitemap_index.xml"]
-        try:
-            robots = self.fetcher.get(self.origin + "/robots.txt")
-            targets += ROBOTS_SITEMAP_RE.findall(robots.text())
-        except Exception:
-            pass
-
-        visited: Set[str] = set()
-        found: List[str] = []
-        while targets and len(found) < self.cfg.max_pages and len(visited) < 25:
-            key = normalize_url(targets.pop(0))
-            if not key or key in visited:
-                continue
-            visited.add(key)
-            try:
-                response = self.fetcher.get(key)
-            except Exception:
-                continue
-            if "xml" not in response.mime and "text" not in response.mime:
-                continue
-            for loc in SITEMAP_LOC_RE.findall(response.text()):
-                loc = html_mod.unescape(loc.strip())
-                if loc.lower().endswith(".xml"):
-                    targets.append(loc)
-                elif in_scope(loc, self.root_host, self.cfg.subdomains):
-                    found.append(loc)
-        for url in found[:self.cfg.max_pages]:
-            self.enqueue(url, 0, "page")
-        if found:
-            self.ui.ok("sitemap.xml leido",
-                       "%d paginas del sitio sembradas de entrada" % len(found))
-        return len(found)
-
     def crawl(self) -> None:
         self.ui.rule("FASE 1  %s  RASTREO Y DESCARGA" % self.ui.g.dot, "cyan")
         self.ensure_engine()
         self.enqueue(self.start_url, 0, "page")
+        if self.cfg.resume:
+            for url, entry in self.cache.items():
+                if "html" in entry.get("type", ""):
+                    self.enqueue(url, 0, "page")
         self.discover()
         if self.queue.empty() and self.page_queue.empty():
             self.ui.error("La URL inicial fue rechazada por los filtros o por robots.txt.")
@@ -2697,6 +2756,9 @@ class Cloner:
         server_mode = self.cfg.link_mode == "server"
         root = strip_www(self.root_host)
 
+        def online(url: str) -> str:
+            return url.replace("//", KEEP, 1) if self.cfg.rewrite_origin else url
+
         def resolve(url: str, kind: str = "asset") -> Optional[str]:
             if "/_webcloner/" in url:             # no reescribir mis propias paginas
                 return None
@@ -2716,7 +2778,7 @@ class Cloner:
                 if target:                        # CDN o subdominio ya bajado
                     self.stats.add(relinked=1)
                     return "/" + quote(target)
-                return None if kind == "guess" else url
+                return None if kind == "guess" else online(url)
 
             if target:
                 self.stats.add(relinked=1)
@@ -2724,7 +2786,7 @@ class Cloner:
             if kind == "guess":
                 return None                       # atributo raro: lo dejo como estaba
             if kind == "ignore":
-                return url                        # formularios, canonical, ...
+                return online(url)                # formularios, canonical, ...
             if kind == "page" and strict and \
                     normalize_url(url) in self.attempted_failed:
                 self.stats.add(fallbacks=1)       # roto en el sitio original
@@ -2732,7 +2794,7 @@ class Cloner:
                                     quote(url, safe=""))
             if kind == "page" and in_scope(url, self.root_host, self.cfg.subdomains):
                 self.stats.add(online=1)          # no entro en el presupuesto
-            return url
+            return online(url)
         return resolve
 
     def _write_fallback(self) -> None:
@@ -2760,6 +2822,7 @@ class Cloner:
         self.ui.rule("FASE 3  %s  REESCRITURA DE ENLACES" % self.ui.g.dot, "magenta")
         if self.cfg.offline_strict:
             self._write_fallback()
+        self.recorder.write(self.cfg.output)
         # los contadores se recalculan: esta fase puede correr mas de una vez
         self.stats.relinked = self.stats.fallbacks = self.stats.online = 0
         total = len(docs)
@@ -2768,43 +2831,59 @@ class Cloner:
         for index, (rel, url, doctype) in enumerate(docs, 1):
             path = self.mapper.absolute(rel)
             try:
-                with open(path, "rb") as handle:
-                    raw = handle.read()
+                with open(self._original_path(rel), "rb") as handle:
+                    text = handle.read().decode("utf-8", "replace")
             except OSError:
                 continue
-            try:
-                text, codec = raw.decode("utf-8"), "utf-8"
-            except UnicodeDecodeError:
-                text, codec = raw.decode("latin-1"), "latin-1"
 
             resolver = self._resolver_for(rel)
-            if doctype == "html":
-                new_text = rewrite_html(text, url, resolver, stamp=self.cfg.stamp)
-            elif doctype == "css":
-                new_text = rewrite_css(
-                    text, lambda value: self._css_link(resolver, url, value))
-            else:
-                new_text = text               # js/json: solo se corrige el origen
-
             # En modo file, cada documento necesita su propio camino a la raiz.
             # El JS se deja con rutas absolutas: ahi entra el arreglo inyectado,
             # porque un script puede ejecutarse desde paginas a distinta altura.
             prefix = ""
-            if self.cfg.link_mode == "file" and doctype in ("html", "css"):
+            if self.cfg.link_mode == "file" and doctype != "text":
                 prefix = root_prefix(rel)
-            if self.cfg.rewrite_origin:
-                new_text, hits = rewrite_origin_text(new_text, self.origins, prefix)
-                origin_hits += hits
-            if doctype == "html" and self.cfg.hint:
-                new_text = inject_script(
-                    new_text,
-                    FILE_FIX_SCRIPT.replace("__ROOT__", root_prefix(rel))
-                    if self.cfg.link_mode == "file" else HINT_SCRIPT)
+            hits = 0
 
-            if new_text != text:
+            def origin_fn(chunk: str, need_path: bool = True) -> str:
+                nonlocal hits
+                if not self.cfg.rewrite_origin:
+                    return chunk
+                chunk, count = rewrite_origin_text(chunk, self.origin_re, prefix, need_path)
+                hits += count
+                return chunk
+
+            def link(value: str) -> Optional[str]:
+                return self._css_link(resolver, url, value)
+
+            if doctype == "html":
+                new_text = rewrite_html(text, url, resolver, stamp=self.cfg.stamp,
+                                        origin_fn=origin_fn)
+            elif doctype == "css":
+                new_text = origin_fn(rewrite_css(text, link), False)
+            elif doctype == "svg":
+                new_text = SVG_REF_RE.sub(
+                    lambda m: m.group(1) + m.group(2) + (link(m.group(3)) or m.group(3)) + m.group(2),
+                    rewrite_css(text, link))
+            else:
+                new_text = origin_fn(text)        # js/json: solo se corrige el origen
+            origin_hits += hits
+            new_text = new_text.replace(KEEP, "//")
+
+            if doctype == "html":
+                if self.cfg.hint:
+                    new_text = inject_script(
+                        new_text,
+                        FILE_FIX_SCRIPT.replace("__ROOT__", root_prefix(rel))
+                        if self.cfg.link_mode == "file" else HINT_SCRIPT)
+                if len(self.recorder):
+                    new_text = self._inject_replay(new_text, rel, url)
+
+            if new_text != text or rel in self.rewritten:
                 try:
                     with open(path, "wb") as handle:
-                        handle.write(new_text.encode(codec, "replace"))
+                        handle.write(new_text.encode("utf-8", "replace"))
+                    self.rewritten.add(rel)
                     rewritten += 1
                 except OSError:
                     pass
@@ -2824,6 +2903,16 @@ class Cloner:
             detail += " %s %d a pagina de aviso" % (self.ui.g.dot, self.stats.fallbacks)
         self.stats.origin_fixed = origin_hits
         self.ui.ok("Enlaces resueltos", detail)
+
+    def _inject_replay(self, text: str, rel: str, url: str) -> str:
+        """El script de la API tiene que cargar antes que cualquier otro."""
+        src = "/" + REPLAY_REL if self.cfg.link_mode == "server" else \
+            "%s/%s" % (root_prefix(rel), REPLAY_REL)
+        tag = '<script data-wc-replay src="%s" data-page="%s"></script>' % (
+            src, html_mod.escape(url, quote=True))
+        head = HEAD_OPEN_RE.search(text) or re.search(r"(?i)<html\b[^>]*>", text)
+        cut = head.end() if head else 0
+        return text[:cut] + tag + text[cut:]
 
     @staticmethod
     def _css_link(resolver, base_url: str, value: str) -> Optional[str]:
@@ -2944,13 +3033,7 @@ class Cloner:
     # ---- FASE 1b · DESCUBRIMIENTO POR OTRAS VIAS ---------------------------
     SITEMAP_NAMES = ("/sitemap.xml", "/sitemap_index.xml", "/sitemap-index.xml",
                      "/wp-sitemap.xml", "/sitemap/sitemap-index.xml",
-                     "/page-sitemap.xml", "/sitemap1.xml")
-
-    # La API de WordPress lista TODAS las paginas, esten enlazadas o no.
-    WP_ROUTES = ("/wp-json/wp/v2/pages?per_page=100&_fields=link",
-                 "/wp-json/wp/v2/posts?per_page=100&_fields=link",
-                 "/?rest_route=/wp/v2/pages&per_page=100&_fields=link",
-                 "/?rest_route=/wp/v2/posts&per_page=100&_fields=link")
+                     "/page-sitemap.xml", "/sitemap1.xml", "/sitemap.xml.gz")
 
     # Nombres de pagina que usa casi cualquier sitio en espanol o ingles.
     COMMON_PATHS = (
@@ -2971,27 +3054,6 @@ class Cloner:
         "inicio", "home", "index", "principal", "sitemap",
     )
     GUESS_EXTS = ("", "/", ".php", ".html", ".htm", ".asp", ".aspx")
-
-    def _discover_wp(self) -> List[str]:
-        """Paginas declaradas por la API REST de WordPress."""
-        found: List[str] = []
-        for route in self.WP_ROUTES:
-            try:
-                response = self.fetcher.get(self.origin + route)
-            except Exception:
-                continue
-            if "json" not in response.mime:
-                continue
-            try:
-                data = json.loads(response.text())
-            except Exception:
-                continue
-            if not isinstance(data, list):
-                continue
-            for item in data:
-                if isinstance(item, dict) and isinstance(item.get("link"), str):
-                    found.append(item["link"])
-        return found
 
     def _discover_robots_paths(self) -> List[str]:
         """
@@ -3038,11 +3100,12 @@ class Cloner:
                 response = self.fetcher.get(key)
             except Exception:
                 continue
-            if "xml" not in response.mime and "text" not in response.mime:
+            body = sources.decompress(response.content)
+            if not body.lstrip().startswith("<"):
                 continue
-            for loc in SITEMAP_LOC_RE.findall(response.text()):
+            for loc in SITEMAP_LOC_RE.findall(body):
                 loc = html_mod.unescape(loc.strip())
-                if loc.lower().endswith(".xml"):
+                if loc.lower().endswith((".xml", ".xml.gz")):
                     pendientes.append(loc)
                 elif in_scope(loc, self.root_host, self.cfg.subdomains):
                     encontradas.append(loc)
@@ -3050,12 +3113,27 @@ class Cloner:
             self.ui.ok("Sitemap leido", "%d paginas declaradas por el sitio"
                        % len(encontradas))
 
-        wp = [u for u in self._discover_wp()
-              if in_scope(u, self.root_host, self.cfg.subdomains)]
-        if wp:
-            self.ui.ok("API de WordPress detectada",
-                       "%d paginas mas listadas por el CMS" % len(wp))
-            encontradas += wp
+        def get(url: str):
+            try:
+                return self.fetcher.get(url)
+            except Exception:
+                return None
+
+        extras = [("RSS/Atom", sources.feeds), ("sitemap.txt / llms.txt", sources.text_lists),
+                  ("API de WordPress", sources.wordpress), ("catalogo Shopify", sources.shopify),
+                  ("rutas de Next.js", sources.nextjs)]
+        if self.cfg.archive_urls or self.cfg.from_archive:
+            extras.append(("archive.org", lambda g, origin: sources.archived(g, self.root_host)))
+        for label, finder in extras:
+            if self.stop.is_set():
+                break
+            self.ui.status(" buscando paginas: %s" % label)
+            nuevas = [u for u in finder(get, self.origin)
+                      if in_scope(u, self.root_host, self.cfg.subdomains)]
+            self.ui.clear()
+            if nuevas:
+                self.ui.ok(label, "%d paginas listadas" % len(nuevas))
+                encontradas += nuevas
 
         pistas = [u for u in self._discover_robots_paths()
                   if in_scope(u, self.root_host, self.cfg.subdomains)]
@@ -3145,15 +3223,21 @@ class Cloner:
             if reason == "bloqueada por robots.txt" and self.cfg.robots and not self.cfg.bruto:
                 bloqueadas += 1
                 continue
+            if reason in ("accion peligrosa", "demasiado grande") or reason.startswith("trampa"):
+                continue
             if reason in ("excluida por patron", "no coincide con --include") \
                     and not self.cfg.bruto:
                 continue                         # lo pediste vos, se respeta
             pendientes[url] = reason
-        for url in list(self.unreachable) + list(self.attempted_failed):
+        room = max(self.page_limit - self.pages_queued, 0)
+        leftover = sorted(self.unreachable) if self.cfg.bruto else sorted(self.unreachable)[:room]
+        for url in leftover + list(self.attempted_failed):
             if not self._lookup(url) and \
                     in_scope(url, self.root_host, self.cfg.subdomains):
                 pendientes.setdefault(url, "no se pudo antes")
 
+        pendientes = {u: r for u, r in pendientes.items()
+                      if posixpath.splitext(urlsplit(u).path)[1].lower() not in ASSET_EXT}
         if not pendientes:
             if bloqueadas:
                 self.ui.warn("%d paginas internas bloqueadas por robots.txt" % bloqueadas,
@@ -3269,7 +3353,7 @@ class Cloner:
         self.audit_missing.discard(key)
         if is_html:
             self._handle_html(rel, key, response.text(), self.cfg.depth)
-        elif response.is_css or "javascript" in response.mime or "json" in response.mime:
+        elif self._is_text_asset(response.mime, key):
             self._handle_text_asset(rel, key, response.text(), response.mime,
                                     self.cfg.depth)
 
@@ -3282,7 +3366,7 @@ class Cloner:
                 response = self.fetcher.get(variant, extra=extra)
             except Exception:
                 continue
-            if not response.content:
+            if not response.content or response.truncated:
                 continue
             if response.is_html and looks_like_challenge(response.text()):
                 continue
@@ -3385,10 +3469,10 @@ class Cloner:
         except OSError:
             return None
 
-    def _fetch_live(self, url: str) -> Optional[str]:
-        """Trae la pagina real otra vez, renderizada si hay navegador."""
-        if self.rendering:
-            result = self.engine.render(url)
+    def _fetch_live(self, url: str, rel: str = "") -> Optional[str]:
+        """Trae la pagina real otra vez, renderizada si la copia lo es."""
+        if self.rendering and rel not in self.server_pages:
+            result = self.engine.render(url, light=True)
             if result.ok and result.html:
                 return result.html
         try:
@@ -3444,7 +3528,7 @@ class Cloner:
                     self.ui.bar(index, len(pending), 16),
                     self.ui.t("%d/%d" % (index, len(pending)), "silver"),
                     self.ui.t(shorten(rel, 32), "grey")))
-                live = self._fetch_live(url)
+                live = self._fetch_live(url, rel)
                 local = self._read_local(rel)
                 if live is None or local is None:
                     continue
@@ -3493,6 +3577,7 @@ class Cloner:
             self.check_fidelity()
             self._write_launcher()
         finally:
+            self.save_state()
             self.close_engine()
 
     def refresh(self) -> None:
@@ -3526,6 +3611,7 @@ class Cloner:
             self.check_fidelity()
             self._write_launcher()
         finally:
+            self.save_state()
             self.close_engine()
 
 
@@ -3587,6 +3673,46 @@ def write_manifest(cloner: Cloner) -> str:
         return ""
 
 
+def run_exports(cfg: Config, ui: UI, root: str) -> None:
+    """Genera las salidas pedidas leyendo el manifiesto de un clon ya hecho."""
+    if not (cfg.zip or cfg.warc or cfg.single_file or cfg.markdown):
+        return
+    try:
+        with open(os.path.join(root, MANIFEST_NAME), encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        ui.error("No hay un clon que exportar en", root)
+        return
+    records = [Record(url=e.get("url", ""), kind="", status=e.get("estado", 0),
+                      content_type=e.get("tipo", ""), local=e.get("local", ""),
+                      error=e.get("error", "")) for e in data.get("archivos", [])]
+    pages = [r for r in records if r.local.endswith((".html", ".htm")) and not r.error]
+    ui.rule("EXPORTACION", "blue")
+    if cfg.zip:
+        ui.ok("ZIP", export.make_zip(root))
+    if cfg.warc:
+        ui.ok("WARC", export.make_warc(root, records))
+    if cfg.markdown:
+        texts = []
+        for record in pages:
+            try:
+                with open(os.path.join(root, record.local), encoding="utf-8",
+                          errors="replace") as handle:
+                    texts.append((record.local, handle.read(), record.url))
+            except OSError:
+                continue
+        ui.ok("Markdown", export.make_markdown(root, texts))
+    if cfg.single_file:
+        folder = ""
+        for record in pages:
+            try:
+                folder = os.path.dirname(export.single_file(root, record.local))
+            except OSError:
+                continue
+        if folder:
+            ui.ok("Un solo archivo por pagina", folder)
+
+
 def final_report(cloner: Cloner, manifest_path: str) -> None:
     ui, cfg, stats = cloner.ui, cloner.cfg, cloner.stats
     g = ui.g
@@ -3625,6 +3751,8 @@ def final_report(cloner: Cloner, manifest_path: str) -> None:
         ("Bajo el umbral", "%d" % sum(1 for v in cloner.fidelity.values()
                                       if v < cfg.check_threshold)),
         ("-", ""),
+        ("API sin red", "%d respuestas guardadas" % len(cloner.recorder)),
+        ("Paginas ajustadas", "%d  (su JS duplicaba o borraba contenido)" % cloner.unstable_pages),
         ("Descargado", human_size(stats.bytes)),
         ("Duracion", human_time(stats.elapsed)),
         ("Velocidad", "%s/s" % human_size(stats.speed)),
@@ -3633,6 +3761,9 @@ def final_report(cloner: Cloner, manifest_path: str) -> None:
         rows.append(("Manifiesto", MANIFEST_NAME))
     title = "CLONADO INTERRUMPIDO" if cloner.interrupted else "CLONADO COMPLETADO"
     ui.panel(title, rows, "yellow" if cloner.interrupted else "green")
+    if cloner.has_modules and cfg.link_mode == "file":
+        ui.warn("El sitio usa modulos de JavaScript (no funcionan con doble clic).",
+                "abrilo con ABRIR-CLON.bat")
 
     errors = [r for r in cloner.records if r.error][:8]
     if errors:
@@ -3889,6 +4020,7 @@ MENU_OPTIONS = [
     ("4", "Abrir la carpeta del clon", "explorador de archivos"),
     ("5", "Clonar otra web", "empieza de nuevo con otra URL"),
     ("6", "Abrir con servidor local", "para webs que dependen de su API"),
+    ("7", "Exportar", "ZIP, WARC, un solo archivo, Markdown"),
     ("0", "Salir", ""),
 ]
 
@@ -3959,6 +4091,14 @@ def post_menu(ui: UI, cfg: Config, cloner: Cloner) -> Tuple[str, str]:
                 open_in_browser(server.url + quote(entry), ui)
                 ui.out()
 
+            elif choice == "7":
+                kind = ui.ask("Formato (zip, warc, uno, md, todo):", "zip").strip().lower()
+                cfg.zip, cfg.warc = kind in ("zip", "todo"), kind in ("warc", "todo")
+                cfg.single_file = kind in ("uno", "todo")
+                cfg.markdown = kind in ("md", "todo")
+                run_exports(cfg, ui, os.path.abspath(cfg.output))
+                ui.out()
+
             elif choice == "5":
                 nueva = ui.ask("URL de la nueva web:", "").strip()
                 if nueva:
@@ -3991,6 +4131,9 @@ ejemplos:
   %(prog)s https://ejemplo.com --delay 0.5 --no-robots --subdomains
   %(prog)s https://ejemplo.com --exclude "/wp-admin" --exclude "\\.pdf$"
   %(prog)s --serve 8000 -o mi_clon                 (previsualizar un clon ya hecho)
+  %(prog)s https://ejemplo.com -A --zip            (todo, y ademas comprimido)
+  %(prog)s https://mi-sitio.com --login            (paginas detras de tu usuario)
+  %(prog)s https://ejemplo.com -o mi_clon --update (solo lo que cambio)
 
 Sin argumentos entra en modo asistente interactivo.
 Para el render con navegador:  """ + PLAYWRIGHT_INSTALL + "\n"
@@ -4057,6 +4200,43 @@ def build_parser() -> argparse.ArgumentParser:
     crawl.add_argument("--exclude", action="append", default=[], metavar="REGEX",
                        help="descartar URLs que coincidan (repetible)")
 
+    new = parser.add_argument_group("captura avanzada")
+    new.add_argument("--interact", action="store_true",
+                     help="abrir desplegables y pestanas y pulsar 'ver mas'")
+    new.add_argument("--responsive", action="store_true",
+                     help="repetir cada pagina en tamano movil y tablet")
+    new.add_argument("--render-threads", type=int, default=3, metavar="N",
+                     help="navegadores en paralelo (def: 3)")
+    new.add_argument("--original-html", action="store_true",
+                     help="guardar el HTML del servidor en vez del renderizado")
+    new.add_argument("--screenshots", action="store_true", help="captura PNG de cada pagina")
+    new.add_argument("--pdf", action="store_true", help="PDF de cada pagina")
+    new.add_argument("--no-replay", action="store_true",
+                     help="no guardar las respuestas fetch/XHR para usarlas sin red")
+    new.add_argument("--sourcemaps", action="store_true",
+                     help="reconstruir el codigo fuente desde los source maps")
+    new.add_argument("--login", action="store_true",
+                     help="abrir un navegador para iniciar sesion antes de clonar")
+    new.add_argument("--update", action="store_true",
+                     help="actualizar un clon: solo se baja lo que cambio")
+    new.add_argument("--resume", action="store_true",
+                     help="continuar un clon interrumpido")
+    new.add_argument("--archive-urls", action="store_true",
+                     help="buscar tambien las paginas que archive.org conoce")
+    new.add_argument("--from-archive", default="", metavar="AAAAMMDD",
+                     help="clonar la copia de archive.org (para sitios caidos)")
+    new.add_argument("--allow-actions", action="store_true",
+                     help="seguir enlaces de cerrar sesion, carrito, borrar...")
+    new.add_argument("--max-query-variants", type=int, default=80, metavar="N",
+                     help="tope de ?combinaciones por ruta (def: 80)")
+
+    exp = parser.add_argument_group("exportar (tambien sobre un clon ya hecho, con -o)")
+    exp.add_argument("--zip", action="store_true", help="comprimir el clon")
+    exp.add_argument("--warc", action="store_true", help="formato de archivado WARC")
+    exp.add_argument("--single-file", action="store_true",
+                     help="cada pagina en un unico HTML autonomo")
+    exp.add_argument("--markdown", action="store_true", help="texto de cada pagina en .md")
+
     content = parser.add_argument_group("contenido y enlaces")
     content.add_argument("--no-assets", action="store_true",
                          help="descargar solo el HTML, sin css/js/imagenes")
@@ -4074,8 +4254,8 @@ def build_parser() -> argparse.ArgumentParser:
                          help="no verificar ni recuperar las referencias rotas")
     content.add_argument("--keep-original-links", action="store_true",
                          help="dejar los enlaces no clonados apuntando al sitio real")
-    content.add_argument("--max-size", type=float, default=25.0, metavar="MB",
-                         help="tamano maximo por archivo (def: 25 MB)")
+    content.add_argument("--max-size", type=float, default=300.0, metavar="MB",
+                         help="tamano maximo por archivo, 0 = sin limite (def: 300)")
     content.add_argument("--no-robots", action="store_true",
                          help="ignorar robots.txt (usalo bajo tu responsabilidad)")
 
@@ -4178,15 +4358,30 @@ def wizard(ui: UI, cfg: Config) -> bool:
         ui.info("Render con navegador no disponible.", PLAYWRIGHT_INSTALL)
         cfg.render = False
     cfg.robots = ui.confirm("Respetar robots.txt?", True)
+    if ui.confirm("Modo total (sin limite de profundidad, clics, movil, codigo fuente)?", False):
+        cfg.depth, cfg.max_pages = 10 ** 6, max(cfg.max_pages, 20000)
+        cfg.complete_extra, cfg.complete_waves = 20000, 12
+        cfg.interact = cfg.responsive = cfg.sourcemaps = True
     ui.out()
     return True
 
 
+def is_clone_dir(path: str) -> bool:
+    return (os.path.isfile(os.path.join(path, MANIFEST_NAME))
+            or os.path.isfile(os.path.join(path, "_webcloner", "estado.json")))
+
+
 def prepare_output(cfg: Config, ui: UI, force: bool) -> bool:
-    """Crea (o vacia) la carpeta destino."""
+    """Crea (o vacia) la carpeta destino. Solo se vacia un clon anterior."""
     path = os.path.abspath(cfg.output)
-    if os.path.isdir(path) and os.listdir(path):
+    if os.path.isdir(path) and os.listdir(path) and not (cfg.update or cfg.resume):
         ui.warn("La carpeta destino ya existe y tiene contenido", shorten(path, 52))
+        if not is_clone_dir(path):
+            if not force and ui.confirm("No es un clon: mezclar sin borrar nada?", False):
+                cfg.output = path
+                return True
+            ui.error("No borro una carpeta que no es un clon.", "elegi otra con -o")
+            return False
         if not force and not ui.confirm("Vaciarla y continuar?", False):
             if ui.confirm("Mezclar el clon nuevo con lo que ya hay?", True):
                 cfg.output = path
@@ -4201,7 +4396,11 @@ def prepare_output(cfg: Config, ui: UI, force: bool) -> bool:
             ui.error("No se pudo vaciar la carpeta", str(exc))
             return False
     try:
-        os.makedirs(path, exist_ok=True)
+        os.makedirs(os.path.join(path, "_webcloner"), exist_ok=True)
+        marker = os.path.join(path, "_webcloner", "estado.json")
+        if not os.path.isfile(marker) and len(os.listdir(path)) == 1:
+            with open(marker, "w", encoding="utf-8") as handle:
+                handle.write("{}")             # marca la carpeta como clon
     except OSError as exc:
         ui.error("No se pudo crear la carpeta destino", str(exc))
         return False
@@ -4235,8 +4434,9 @@ def show_plan(ui: UI, cfg: Config) -> None:
         ("Subdominios", "si" if cfg.subdomains else "no"),
         ("Navegacion", "archivos locales: se abre a doble clic"
          if cfg.link_mode == "file" else "rutas del sitio real + servidor local"),
-        ("Profundidad real", "sin limite" if cfg.depth >= 10 ** 6
-         else "%d niveles" % cfg.depth),
+        ("Interaccion", "desplegables, pestanas y 'ver mas'" if cfg.interact else "solo scroll"),
+        ("Movil y tablet", "si" if cfg.responsive else "no"),
+        ("API sin red", "si" if cfg.replay else "no"),
         ("Reparacion", "hasta 12 metodos por fallo%s" % (" + archive.org"
                                                          if cfg.wayback else "")
          if cfg.repair else "no"),
@@ -4272,7 +4472,10 @@ def build_config(args) -> Config:
         args.guess = True
         args.retries = max(args.retries, 4)
         args.guess_limit = max(args.guess_limit, 800)
+    if args.from_archive:                           # el sitio vivo no se toca
+        render = False
     if args.full:                                   # preset "clonalo todo"
+        args.interact = args.responsive = args.sourcemaps = True
         args.deep = True
         args.max_pages = max(args.max_pages, 20000)
         args.complete_extra = max(args.complete_extra, 20000)
@@ -4302,6 +4505,14 @@ def build_config(args) -> Config:
         repair=not args.no_repair, repair_rounds=max(0, args.repair_rounds),
         wayback=not args.no_wayback, guess=args.guess or args.bruto,
         guess_limit=max(0, args.guess_limit), bruto=args.bruto,
+        render_threads=max(1, min(args.render_threads, 8)), interact=args.interact,
+        responsive=args.responsive, original_html=args.original_html,
+        screenshots=args.screenshots, pdf=args.pdf, replay=not args.no_replay,
+        allow_actions=args.allow_actions, max_query_variants=max(1, args.max_query_variants),
+        update=args.update, resume=args.resume, login=args.login,
+        sourcemaps=args.sourcemaps, archive_urls=args.archive_urls,
+        from_archive=re.sub(r"\D", "", args.from_archive), zip=args.zip, warc=args.warc,
+        single_file=args.single_file, markdown=args.markdown,
     )
 
 
@@ -4333,6 +4544,18 @@ def clone_once(cfg: Config, ui: UI, args) -> Optional[Cloner]:
     if not prepare_output(cfg, ui, args.force):
         return None
     ui.out()
+
+    if cfg.login:
+        if not BrowserEngine.available():
+            ui.error("--login necesita Playwright.", PLAYWRIGHT_INSTALL)
+            return None
+        cfg.storage_state = interactive_login(cfg.url, cfg.user_agent)
+        jar = [c for c in (cfg.storage_state or {}).get("cookies", [])
+               if same_site("http://" + c.get("domain", "").lstrip("."), host_of(cfg.url))
+               or same_site(cfg.url, c.get("domain", "").lstrip("."))]
+        if jar:
+            cfg.cookie = "; ".join("%s=%s" % (c["name"], c["value"]) for c in jar)
+        ui.ok("Sesion capturada", "%d cookies (no se guardan en disco)" % len(jar))
 
     cloner = Cloner(cfg, ui)
     try:
@@ -4368,6 +4591,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     cfg = build_config(args)
+    if args.output and not args.url and (cfg.zip or cfg.warc or cfg.single_file
+                                         or cfg.markdown):      # solo exportar
+        run_exports(cfg, ui, os.path.abspath(args.output))
+        return 0
     interactive = sys.stdin.isatty() and not args.no_menu
 
     if not cfg.url:
@@ -4385,6 +4612,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         last = cloner
         manifest_path = write_manifest(cloner) if cfg.manifest else ""
         final_report(cloner, manifest_path)
+        run_exports(cfg, ui, cfg.output)
 
         if cfg.serve_port and not interactive:
             serve_clone(cfg.output, cfg.serve_port, ui)

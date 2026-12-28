@@ -46,12 +46,15 @@ from __future__ import annotations
 import argparse
 import difflib
 import hashlib
+import importlib.util
 import json
 import os
 import posixpath
 import queue
 import re
 import shutil
+import site
+import subprocess
 import sys
 import threading
 import time
@@ -72,7 +75,7 @@ from wclib.browser import PLAYWRIGHT_INSTALL, BrowserEngine, interactive_login
 from wclib.replay import REPLAY_REL, Recorder
 
 APP_NAME = "WebCloner"
-APP_VERSION = "5.0.0"
+APP_VERSION = "5.1.0"
 APP_TAG = "Clonador de sitios web con control de fidelidad"
 
 try:  # acelerador opcional: sesiones persistentes, cookies y compresion
@@ -4573,6 +4576,48 @@ def clone_once(cfg: Config, ui: UI, args) -> Optional[Cloner]:
     return cloner
 
 
+def ensure_dependencies(ui: UI) -> None:
+    """Si faltan playwright o requests, pregunta y los instala con pip."""
+    global requests, HAS_REQUESTS
+    missing = []
+    if not BrowserEngine.available():
+        missing.append("playwright")
+    if not HAS_REQUESTS:
+        missing.append("requests")
+    if not missing:
+        return
+
+    names = " y ".join(missing)
+    ui.warn("Falta instalar %s." % names, "sin esto el clon sale menos fiel")
+    if not ui.confirm("Instalar ahora?", True):
+        ui.info("Se sigue sin instalar.")
+        return
+
+    pip = [sys.executable, "-m", "pip"]
+    try:
+        if importlib.util.find_spec("pip") is None:
+            subprocess.call([sys.executable, "-m", "ensurepip", "--upgrade"])
+        failed = subprocess.call(pip + ["install"] + missing) != 0
+    except (OSError, KeyboardInterrupt):
+        failed = True
+    if failed:
+        ui.error("No se pudo instalar %s." % names,
+                 "a mano: %s install %s" % (" ".join(pip), " ".join(missing)))
+        return
+
+    # pip pudo instalar en la carpeta del usuario, que quiza no existia al arrancar
+    if site.ENABLE_USER_SITE:
+        site.addsitedir(site.getusersitepackages())
+    importlib.invalidate_caches()
+    if not HAS_REQUESTS:
+        try:
+            import requests as module  # type: ignore
+            requests, HAS_REQUESTS = module, True
+        except Exception:  # pragma: no cover
+            pass
+    ui.ok("Instalado", names)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     _enable_windows_vt()
     try:
@@ -4585,6 +4630,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ui = UI(color=color, quiet=args.quiet, verbose=args.verbose,
             fancy=(not args.ascii) and _unicode_ok())
     ui.banner()
+
+    if sys.stdin.isatty() and not args.yes:         # nunca instala sin preguntar
+        ensure_dependencies(ui)
 
     if args.serve and not args.url:                 # modo solo servidor
         serve_clone(args.output or ".", args.serve, ui)

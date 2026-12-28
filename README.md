@@ -27,7 +27,7 @@ Clonador de sitios web en Python: descarga un sitio completo (HTML, CSS, JS, im�
 
 ## Instalación
 
-Funciona solo con Python. Para el render con navegador (muy recomendado):
+Funciona solo con Python. Para el render con navegador (muy recomendado) usa `playwright` y `requests`: si faltan, al abrirlo te pregunta y los instala. También a mano:
 
 ```
 pip install playwright requests

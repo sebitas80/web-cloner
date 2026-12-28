@@ -2,6 +2,34 @@
 
 Clonador de sitios web en Python: descarga un sitio completo (HTML, CSS, JS, imágenes, fuentes, media) y reescribe los enlaces para que la copia funcione offline.
 
+![El sitio original y su clon abierto desde el disco, sin internet](docs/img/original-vs-clon.jpg)
+
+*A la izquierda la web en internet; a la derecha, su clon abierto desde el disco con la red bloqueada. El JavaScript y el 3D siguen funcionando, también al hacer scroll:*
+
+![La misma comparación más abajo en la página](docs/img/original-vs-clon-scroll.jpg)
+
+## Cómo funciona
+
+![Los seis pasos: descubre, descarga, completa, reescribe, repara y compara](docs/img/como-funciona.png)
+
+## Paso a paso
+
+**1. Abrilo y contestá las preguntas.** Sin argumentos arranca el asistente; Enter deja el valor sugerido.
+
+![Asistente interactivo](docs/img/2-asistente.png)
+
+**2. Revisá el plan** antes de que empiece.
+
+![Plan de clonado](docs/img/1-plan.png)
+
+**3. Seguí las fases** mientras descarga, reescribe y controla el resultado.
+
+![Fases del clonado](docs/img/3-fases.png)
+
+**4. Mirá el resumen** y elegí qué hacer: abrir el clon, reparar fallos o exportar.
+
+![Resumen y menú final](docs/img/4-resumen.png)
+
 ## Qué hace
 
 **Captura**
@@ -32,6 +60,8 @@ Funciona solo con Python. Para el render con navegador (muy recomendado) usa `pl
 ```
 pip install playwright requests
 ```
+
+![Aviso de dependencias que faltan](docs/img/5-dependencias.png)
 
 Usa el Edge o Chrome que ya tengas. Si no hay ninguno: `python -m playwright install chromium`.
 

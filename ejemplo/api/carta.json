@@ -1,0 +1,38 @@
+[
+ {
+  "nombre": "Cortado cometa",
+  "tipo": "cafe",
+  "precio": "2,20",
+  "detalle": "Espresso con un toque de leche tibia."
+ },
+ {
+  "nombre": "Tarta supernova",
+  "tipo": "dulce",
+  "precio": "4,50",
+  "detalle": "Queso horneado con frutos rojos."
+ },
+ {
+  "nombre": "Frappé polar",
+  "tipo": "frio",
+  "precio": "3,80",
+  "detalle": "Café batido con hielo y vainilla."
+ },
+ {
+  "nombre": "Filtrado lunar",
+  "tipo": "cafe",
+  "precio": "3,00",
+  "detalle": "Origen Etiopía, notas cítricas."
+ },
+ {
+  "nombre": "Medialuna",
+  "tipo": "dulce",
+  "precio": "1,60",
+  "detalle": "Hojaldre de manteca, hecho en casa."
+ },
+ {
+  "nombre": "Cold brew orbital",
+  "tipo": "frio",
+  "precio": "3,50",
+  "detalle": "Doce horas de extracción en frío."
+ }
+]

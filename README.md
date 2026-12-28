@@ -2,11 +2,26 @@
 
 Clonador de sitios web en Python: descarga un sitio completo (HTML, CSS, JS, imágenes, fuentes, media) y reescribe los enlaces para que la copia funcione offline.
 
-![El sitio original y su clon abierto desde el disco, sin internet](docs/img/original-vs-clon.jpg)
+> Las capturas usan **Café Nebulosa**, una web de ejemplo ficticia creada para esta documentación. Está en [`ejemplo/`](ejemplo).
 
-*A la izquierda la web en internet; a la derecha, su clon abierto desde el disco con la red bloqueada. El JavaScript y el 3D siguen funcionando, también al hacer scroll:*
+![La web de ejemplo y su clon abierto desde el disco](docs/img/original-vs-clon.jpg)
 
-![La misma comparación más abajo en la página](docs/img/original-vs-clon-scroll.jpg)
+*A la izquierda la web de ejemplo; a la derecha su clon, abierto desde el disco con el servidor apagado.*
+
+![Contenido cargado por JavaScript, igual en el clon](docs/img/original-vs-clon-scroll.jpg)
+
+*Los productos los dibuja JavaScript a partir de una API: en el clon siguen apareciendo.*
+
+![Filtro de la carta funcionando en el clon](docs/img/original-vs-clon-carta.jpg)
+
+*Los enlaces entre páginas y los botones de filtro también funcionan.*
+
+Para probarlo, en dos terminales:
+
+```
+python -m http.server 8000 --bind 127.0.0.1 --directory ejemplo
+python webcloner.py http://127.0.0.1:8000/
+```
 
 ## Cómo funciona
 

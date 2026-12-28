@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# clones generados (contienen contenido de terceros y a veces cookies)
+clon_*/
+webcloner-report.json
